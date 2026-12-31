@@ -4,9 +4,7 @@
 #include "a53_transport.h"
 #include <ps5/klog.h>
 #include "fpkg_patch.h"
-#include "fpkg_msgbuf_backend.h"
 #include "fpkg_write_backend.h"
-#include "fpkg_bootstrap_common.h"
 #include "fpkg_key_hook.h"
 #include "libkernel_getpid.h"
 
@@ -668,38 +666,6 @@ static int detect_console_target(enum fpkg_target_type *target)
     return 0;
 }
 
-static int install_msgbuf(uint32_t firmware)
-{
-    enum fpkg_target_type target;
-    struct fpkg_patch_transport transport;
-
-    if(detect_console_target(&target))
-        return install_stage_failed("detect MSGBUF console target", -1);
-    const struct a53_transport_options options = {
-        .persistent = 1,
-        .batch = 1,
-        .mixed_io = 0,
-        .target = target,
-    };
-    if(!fpkg_patch_target_supported(firmware, target))
-    {
-        klog_printf("kstuff-ng: fpkg: [!] no MSGBUF FPKG profile for firmware 0x%08x target %s\n",
-               firmware, fpkg_patch_target_name(target));
-        return -1;
-    }
-    if(a53_transport_initialize(&options))
-        return install_stage_failed("initialize MSGBUF A53 transport", -1);
-    g_key_hook_supported = fpkg_has_key_hook(firmware, target);
-    a53_transport_make_fpkg(&transport, 1, firmware);
-    transport.quiet_mode = 1;
-    if(fpkg_msgbuf_enable(&transport, firmware, target))
-        return install_stage_failed("enable MSGBUF backend", -1);
-    transport.has_time = key_hook_has_time;
-    transport.has_time_present = key_hook_check_has_time;
-    return fpkg_patch_run_target(&transport, firmware, target,
-                                FPKG_PATCH_INSTALL, 1);
-}
-
 static int install_a53_write(struct fpkg_patch_transport *transport,
                              uint32_t firmware, enum fpkg_target_type target)
 {
@@ -794,8 +760,8 @@ static int install_patch(void)
     }
     if(g_fpkg_reboot_required)
         return FPKG_PATCH_REBOOT_REQUIRED;
-    return firmware < 0x11600000U
-           ? install_sdbgp(firmware) : install_msgbuf(firmware);
+    /* 10.01-only: the MSGBUF path exists on 11.60+ only. */
+    return install_sdbgp(firmware);
 }
 
 static int run_install_locked(void)

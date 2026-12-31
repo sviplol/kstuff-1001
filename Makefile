@@ -109,8 +109,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(BEARSSL_LIB) $(LDLIBS) -Wl,-s -Wl,--gc-sections -Wl,--icf=all
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_WRITE_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_WRITE_OBJ) $(BEARSSL_LIB) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

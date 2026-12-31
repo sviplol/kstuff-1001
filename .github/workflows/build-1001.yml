@@ -76,6 +76,11 @@ jobs:
           test "$(grep -cE '#include "shellcore_patches/[0-9]+_[0-9]+\.h"' src/core/core_main.c)" -eq 1
           grep -q 'offsets/10_01.h' src/core/offsets.c
           grep -q 'shellcore_patches/10_01.h' src/core/core_main.c
+          # dead-path removal checks (10.01-only)
+          test ! -f src/fpkg/fpkg_msgbuf_backend.c
+          test ! -f src/fpkg/fpkg_msgbuf_profile.c
+          test ! -f src/fpkg/fpkg_alias_embed.S
+          echo "dead-path checks ok"
           echo "10.01-only sanity ok"
 
       - name: Build
