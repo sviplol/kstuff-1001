@@ -64,7 +64,6 @@ jobs:
 
       - name: Verify crypto submodules
         run: |
-          git submodule status --recursive
           test -f module/BearSSL/src/ssl/ssl_engine.c
           test -f module/isa-l_crypto/include/isa-l_crypto/aes_xts.h
 
