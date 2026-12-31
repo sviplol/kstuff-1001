@@ -1651,21 +1651,7 @@ static int wait_coredump_task_idle(void) {
 struct polled_reply {
     uint32_t offset;       /* Reply header position in the DMA buffer. */
     uint32_t min_text;     /* Minimum GET_MSGBUF text_size when worker_nonce == 0. */
-    uint64_t worker_nonce; /* Nonzero for GET_BACKTRACE worker requests. */
-};
-
-static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
-                                   uint64_t nonce,
-                                   struct fpkg_bootstrap_worker_result *out);
-
-/* polled: poll the DMA buffer for this reply, or NULL to wait for the kernel's event. */
-struct msgbuf_mdsr_state {
-    uint64_t fields;
-    uint64_t ds_va;
-    uint64_t saved_offset;
-    uint64_t saved_size;
-    uint64_t saved_last;
-};
+;
 
 
 struct fpkg_backtrace_packet {
