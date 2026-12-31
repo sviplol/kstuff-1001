@@ -2036,66 +2036,6 @@ static int send_sdbgp_packet(void *request, uint32_t request_size,
                                    0, 0, 0, NULL);
 }
 
-static int write_items_on_core(enum a53_core_lane lane,
-                               const uint64_t *addresses,
-                               const void *const *sources,
-                               const uint32_t *sizes, uint32_t count) {
-    if (!g_initialized || count == 0 || count > 2 ||
-        (lane != A53_CORE_LANE0 && lane != A53_CORE_LANE1))
-        return -1;
-    for (uint32_t i = 0; i < count; i++)
-        if (!sources[i] || sizes[i] == 0 ||
-            sizes[i] > SDBGP_MAX_WRITE_CHUNK ||
-            addresses[i] > UINT64_MAX - sizes[i])
-            return -1;
-    const uint32_t prefix_size = lane == A53_CORE_LANE1 ? 0x40U : 0;
-    uint32_t inner_size = sizeof(struct deci5s_cmd_hdr);
-    for (uint32_t i = 0; i < count; i++)
-        inner_size += sizeof(struct sdbgp_write_command) +
-                      sizeof(struct deci5s_mem_arg) + round_up_8(sizes[i]);
-    uint8_t *raw = calloc(1, prefix_size + inner_size);
-    if (!raw)
-        return -1;
-    if (prefix_size) {
-        uint32_t *outer = (uint32_t *)raw;
-        outer[0] = DECI5S_MAGIC;
-        outer[1] = 0x28U;
-        outer[2] = 0x28U;
-        outer[0x30U / 4U] = 0x11U;
-    }
-    struct deci5s_cmd_hdr *inner =
-        (struct deci5s_cmd_hdr *)(raw + prefix_size);
-    initialize_outer(inner, inner_size, count);
-    struct deci5s_mem_arg arguments[2];
-    uint8_t *cursor = (uint8_t *)(inner + 1);
-    for (uint32_t i = 0; i < count; i++) {
-        struct sdbgp_write_command *command =
-            (struct sdbgp_write_command *)cursor;
-        command->common.self_size = sizeof(*command);
-        command->common.total_size = sizeof(*command) +
-                                     sizeof(arguments[i]) +
-                                     round_up_8(sizes[i]);
-        command->common.type = SDBGP_WRITE_MEMORY;
-        command->common.command_no = i;
-        command->n_args = 1;
-        arguments[i] = (struct deci5s_mem_arg) {0};
-        arguments[i].self_size = sizeof(arguments[i]);
-        arguments[i].access_size = access_size(addresses[i], sizes[i]);
-        arguments[i].mem_type = MEM_TYPE_PA_TO_EL3;
-        arguments[i].addr = addresses[i];
-        arguments[i].size = sizes[i];
-        memcpy(cursor + sizeof(*command), &arguments[i], sizeof(arguments[i]));
-        memcpy(cursor + sizeof(*command) + sizeof(arguments[i]),
-               sources[i], sizes[i]);
-        cursor += command->common.total_size;
-    }
-    int result = send_sdbgp_packet(raw, prefix_size + inner_size,
-                                     NULL, 0, lane == A53_CORE_LANE1, 0, NULL,
-                                     arguments, count, 0);
-    free(raw);
-    return result;
-}
-
 struct msgbuf_mdsr_state {
     uint64_t fields;
     uint64_t ds_va;
@@ -2119,31 +2059,6 @@ _Static_assert(sizeof(struct fpkg_backtrace_packet) +
                    sizeof(struct deci5s_cmd_hdr) + 0x28U <=
                    SDBGP_SCAN_SIZE,
                "GET_BACKTRACE request and response fit the DECI aperture");
-
-static struct fpkg_backtrace_packet *build_backtrace_packet(
-        const void *plan, uint32_t plan_size) {
-    if (!plan || plan_size < sizeof(struct fpkg_bootstrap_deci_plan) ||
-        plan_size > SDBGP_SCAN_SIZE - sizeof(struct fpkg_backtrace_packet) -
-                    sizeof(struct deci5s_cmd_hdr) - 0x28U)
-        return NULL;
-    struct fpkg_backtrace_packet *packet =
-        calloc(1, sizeof(*packet) + plan_size);
-    if (!packet)
-        return NULL;
-    packet->outer[0] = DECI5S_MAGIC;
-    packet->outer[1] = 0x28U;
-    packet->outer[2] = 0x28U;
-    packet->outer[0x30U / 4U] = 0x11U;
-    initialize_outer(&packet->header,
-                     sizeof(*packet) - 0x40U + plan_size, 1);
-    packet->command.common.self_size = sizeof(packet->command) +
-                                        sizeof(packet->reserved);
-    packet->command.common.total_size =
-        packet->command.common.self_size + plan_size;
-    packet->command.common.type = SDBGP_GET_BACKTRACE;
-    memcpy(packet + 1, plan, plan_size);
-    return packet;
-}
 
 static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
                                    uint64_t nonce,
