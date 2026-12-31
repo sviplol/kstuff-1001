@@ -1515,9 +1515,6 @@ void a53_transport_reset_stats(void) {
 
 static int direct_lane_layout_supported(void);
 
-void fpkg_critical_notifications_reset(void) {
-    g_critical_notification_sent = 0;
-}
 
 void a53_transport_make_fpkg(struct fpkg_patch_transport *out, int fast_mode,
                             uint32_t firmware) {
@@ -1634,9 +1631,10 @@ struct polled_reply {
     uint64_t worker_nonce; /* Nonzero for GET_BACKTRACE worker requests. */
 };
 
-                                   struct fpkg_bootstrap_worker_result *out);
 
 /* polled: poll the DMA buffer for this reply, or NULL to wait for the kernel's event. */
+static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
+                                 const void *source, uint32_t source_size,
                                  int core1, int far_write, uint64_t *buffer_out,
                                  const struct deci5s_mem_arg *write_arguments,
                                  uint32_t write_count, int worker_invoke,
@@ -1964,14 +1962,6 @@ out:
     return result;
 }
 
-                               int core1, int far_write, uint64_t *buffer_out,
-                               const struct deci5s_mem_arg *write_arguments,
-                               uint32_t write_count, int worker_invoke) {
-    return send_sdbgp_packet_ex(request, request_size, source, source_size,
-                                  core1, far_write, buffer_out,
-                                  write_arguments, write_count, worker_invoke,
-                                   0, 0, 0, NULL);
-}
 
                                const void *const *sources,
                                const uint32_t *sizes, uint32_t count) {
