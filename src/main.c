@@ -299,8 +299,7 @@ static void* license_repair_thread(void* arg)
     klog_printf("kstuff-ng: license: %u added\n", licenses);
     load_stamp("license repair");
     if(licenses)
-        notify("已修复 %u 个缺失的 DLC 授权，锁住的DLC应该可用了",
-               licenses, licenses == 1 ? "" : "s");
+        notify("已修复 %u 个缺失的 DLC 授权，锁住的DLC应该可用了", licenses);
     return 0;
 }
 int main(void)
