@@ -1,0 +1,14 @@
+build/*
+*.elf
+*.o
+*.bin
+*.d
+/.build-config
+/src/kelf
+/src/kelf_notf
+/src/structs.inc
+/src/uelf/uelf
+__pycache__/
+
+
+/tools/

@@ -1,0 +1,130 @@
+name: Publish Payload Manager repo.json
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to latest release)
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to attach repo.json to
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  repo-json:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Generate and attach repo.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$RELEASE_TAG}"
+          if [ -n "$TAG" ]; then
+            gh release view "$TAG" --repo "$GH_REPO" --json tagName,name,publishedAt,assets > release.json
+          else
+            gh release view --repo "$GH_REPO" --json tagName,name,publishedAt,assets > release.json
+          fi
+
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re, subprocess, sys
+
+          repo = os.environ["GH_REPO"]
+          event_name = os.environ.get("EVENT_NAME", "")
+          with open("release.json", "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          tag = rel["tagName"]
+          published_at = rel.get("publishedAt") or ""
+          assets = rel.get("assets") or []
+
+          def pick_elf(items):
+              elfs = [a for a in items if a.get("name", "").endswith(".elf")]
+              for prefix in ("kstuff-ng-p2k-", "kstuff"):
+                  for a in elfs:
+                      if a["name"].startswith(prefix):
+                          return a
+              return elfs[0] if elfs else None
+
+          asset = pick_elf(assets)
+          if not asset:
+              if event_name == "release":
+                  print(f"No .elf release asset attached yet on {tag}; deferring repo.json to Build and release.")
+                  sys.exit(0)
+              sys.exit(f"No .elf release asset found on {tag}")
+
+          asset_name = asset["name"]
+          digest = asset.get("digest") or ""
+          m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest)
+          if m_dig:
+              checksum = m_dig.group(1).lower()
+          else:
+              subprocess.run(
+                  ["gh", "release", "download", tag, "--repo", repo, "--pattern", asset_name, "--output", "payload.elf", "--clobber"],
+                  check=True,
+              )
+              h = hashlib.sha256()
+              with open("payload.elf", "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              checksum = h.hexdigest().lower()
+
+          if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+              sys.exit(f"Invalid SHA-256 checksum: {checksum!r}")
+
+          # Convert v1.06-p2k.3 -> v1.06.3 so Payload Manager compares versions numerically
+          # (alphabetical tokens like -p2k are treated as pre-releases).
+          m_ver = re.fullmatch(r"(v?\d+(?:\.\d+)+)-p2k\.(\d+)", tag)
+          version = f"{m_ver.group(1)}.{m_ver.group(2)}" if m_ver else tag
+
+          if re.match(r"^\d{4}-\d{2}-\d{2}", published_at):
+              last_update = published_at[:10]
+          else:
+              last_update = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+          manifest = {
+              "name": "kstuff-ng-p2k",
+              "payloads": [
+                  {
+                      "id": "kstuff-ng-p2k",
+                      "name": "kstuff-ng-p2k",
+                      "filename": "kstuff-ng-p2k.elf",
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{asset_name}",
+                      "description": "Unified PS5 1.00-14.42 kstuff-ng-p2k build (FPKG, FSELF, Rest Mode, ASLR disabled on 1.00-14.42, early-access 14.xx fixes).",
+                      "version": version,
+                      "last_update": last_update,
+                      "category": "Kernel Exploit",
+                      "checksum": checksum,
+                      "author": "Pharaoh2k",
+                      "details_url": f"https://raw.githubusercontent.com/{repo}/main/README.md",
+                      "source": f"https://github.com/{repo}/releases",
+                  }
+              ],
+          }
+
+          with open("repo.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          with open("resolved_tag.txt", "w", encoding="utf-8") as f:
+              f.write(tag)
+          PY
+
+          if [ -f repo.json ] && [ -f resolved_tag.txt ]; then
+            RESOLVED_TAG="$(cat resolved_tag.txt)"
+            gh release upload "$RESOLVED_TAG" repo.json --repo "$GH_REPO" --clobber
+          fi

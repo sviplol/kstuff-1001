@@ -1,0 +1,7 @@
+#ifndef KSTUFF_FPKG_FIRMWARE_POLICY_H
+#define KSTUFF_FPKG_FIRMWARE_POLICY_H
+
+/* 10.01-only build. */
+#define KSTUFF_FPKG_MAX_FIRMWARE 0x1001U
+
+#endif

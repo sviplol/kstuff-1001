@@ -1,0 +1,19 @@
+#include "blob_embed.h"
+
+asm(".section .data\n"
+    ".balign 16\n"
+    ".globl kek\n"
+    ".globl kek_end\n"
+    "kek:\n"
+    ".incbin \"src/kelf\"\n"
+    "kek_end:\n");
+
+/* 10.01-only: kek_notf blob removed */
+
+asm(".section .data\n"
+    ".balign 16\n"
+    ".globl uek\n"
+    ".globl uek_end\n"
+    "uek:\n"
+    ".incbin \"src/uelf/uelf.bin\"\n"
+    "uek_end:\n");
