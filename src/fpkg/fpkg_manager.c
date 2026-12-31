@@ -177,21 +177,7 @@ static int resume_has_time(uint32_t ms)
 /* With an encrypted FPKG mounted across the sleep, a missing key hook makes the
  * kernel side refuse readiness, and then no app resumes. A late finish is no
  * worse, so there is no limit. The same goes for mounts of unknown kind. */
-static int key_hook_has_time(uint32_t ms)
-{
-    const struct power_monitor_state *monitor = &g_power_monitor;
-    int encrypted = !monitor->no_retained_mounts && !monitor->resume_mount_count;
-    for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
-        encrypted |= monitor->resume_mounts[i].encrypted;
-    return encrypted || resume_has_time(ms);
-}
-
 /* Giving up here turns all FPKGs off, so any mounted one denies the resume. */
-static int key_hook_check_has_time(uint32_t ms)
-{
-    return !g_power_monitor.no_retained_mounts || resume_has_time(ms);
-}
-
 static int install_stage_failed(const char *stage, int result)
 {
     klog_printf("kstuff-ng: fpkg: [!] FPKG installation stage failed: %s (result=%d)\n",
