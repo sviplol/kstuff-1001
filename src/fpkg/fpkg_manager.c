@@ -4,6 +4,7 @@
 #include "a53_transport.h"
 #include <ps5/klog.h>
 #include "fpkg_patch.h"
+#include "fpkg_bootstrap_common.h"
 #include "fpkg_write_backend.h"
 #include "fpkg_key_hook.h"
 #include "libkernel_getpid.h"

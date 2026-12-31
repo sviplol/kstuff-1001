@@ -2,6 +2,7 @@
 #include "fpkg_bootstrap_common.h"
 #include <ps5/klog.h>
 #include "fpkg_msgbuf_layout.h"
+#include "fpkg_msgbuf_profile.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1564,6 +1565,26 @@ _Static_assert(MSGBUF_DMA_SOURCE_PA ==
                    A53_DMA_BASE_PA + A53_DMA_SOURCE_OFF,
                "A53 DMA source offset");
 
+static int direct_lane_layout_supported(void) {
+    if (!g_initialized)
+        return 0;
+    uint64_t state = g_state_addr - g_mp4sc;
+    uint64_t flags = g_flags_addr - g_mp4sc;
+    uint64_t size = g_size_slot - g_mp4sc;
+    uint64_t iommu = g_iommu_slot - g_mp4sc;
+    uint64_t buffer = g_buffer_slot - g_mp4sc;
+    for (size_t i = 0;
+         i < sizeof(g_mailbox_layouts) / sizeof(g_mailbox_layouts[0]); i++) {
+        if (state == g_mailbox_layouts[i].state &&
+            flags == g_mailbox_layouts[i].flags &&
+            size == g_mailbox_layouts[i].size &&
+            iommu == g_mailbox_layouts[i].iommu &&
+            buffer == g_mailbox_layouts[i].buffer)
+            return 1;
+    }
+    return 0;
+}
+
 /* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear it sleeps 1 s before notifying us; with it set it returns at once. */
 enum {
     MP4_STATE_OFF = 0x4ec,
@@ -2075,75 +2096,6 @@ static int write_items_on_core(enum a53_core_lane lane,
     return result;
 }
 
-int a53_transport_write_memory_on_core(enum a53_core_lane lane,
-                                       uint64_t address, const void *source,
-                                       uint32_t size) {
-    return write_items_on_core(lane, &address, &source, &size, 1);
-}
-
-;
-    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
-    uint64_t oberon = 0, magic_600 = 0, magic_700 = 0, magic_780 = 0;
-    if (!g_mp4sc ||
-        kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
-        (oberon >> 40) != 0xffffffULL ||
-        oberon > UINT64_MAX - 0x780008ULL ||
-        kread64_checked(oberon + 0x700000, &magic_700) != 0 ||
-        kread64_checked(oberon + 0x780000, &magic_780) != 0)
-        return -1;
-    uint64_t ds = 0;
-    if (magic_700 == magic && magic_780 == magic)
-        ds = oberon + 0x700000;
-    else if (magic_700 == magic &&
-             kread64_checked(oberon + 0x600000, &magic_600) == 0 &&
-             magic_600 == magic)
-        ds = oberon + 0x600000;
-    if (!ds)
-        return -1;
-
-    const uint64_t fields = ds + 0x208;
-    uint64_t offset, size, last, count;
-    if (msgbuf_read_mdsr_fields(fields, &offset, &size, &last, &count) != 0 ||
-        offset > 0x10000ULL || size == 0 || size > 0x1000000ULL ||
-        last > size || count != 0)
-        return -1;
-
-    klog_printf("kstuff-ng: fpkg: Waiting for %u unchanged MDSR reads\n", QUIET_READS);
-    unsigned quiet_reads = 0;
-    /* The initial snapshot above is read 1 of MAX_READS. */
-    for (unsigned read = 2; read <= MAX_READS; read++) {
-        usleep(QUIET_INTERVAL_US);
-        uint64_t next_offset, next_size, next_last, next_count;
-        if (msgbuf_read_mdsr_fields(fields, &next_offset, &next_size,
-                                   &next_last, &next_count) != 0 ||
-            next_offset > 0x10000ULL || next_size == 0 ||
-            next_size > 0x1000000ULL || next_last > next_size ||
-            next_count != 0)
-            return -1;
-        if (next_offset == offset && next_size == size && next_last == last) {
-            if (++quiet_reads == QUIET_READS)
-                return 0;
-        } else {
-            quiet_reads = 0;
-            klog_printf("kstuff-ng: fpkg: MDSR changed at read %u/%u: "
-                   "offset=0x%llx->0x%llx size=0x%llx->0x%llx "
-                   "last=0x%llx->0x%llx\n",
-                   read, MAX_READS,
-                   (unsigned long long)offset,
-                   (unsigned long long)next_offset,
-                   (unsigned long long)size,
-                   (unsigned long long)next_size,
-                   (unsigned long long)last,
-                   (unsigned long long)next_last);
-        }
-        offset = next_offset;
-        size = next_size;
-        last = next_last;
-    }
-    klog_printf("kstuff-ng: fpkg: [!] MDSR did not stabilize after %u reads\n", MAX_READS);
-    return -1;
-}
-
 struct msgbuf_mdsr_state {
     uint64_t fields;
     uint64_t ds_va;
@@ -2151,6 +2103,7 @@ struct msgbuf_mdsr_state {
     uint64_t saved_size;
     uint64_t saved_last;
 };
+
 
 struct fpkg_backtrace_packet {
     uint32_t outer[16];
