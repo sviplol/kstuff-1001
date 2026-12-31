@@ -177,8 +177,6 @@ static uint64_t g_transport_opens;
 static uint64_t g_elapsed_ticks;
 static int g_lane0_publication_uncertain;
 static int g_critical_notification_sent;
-static int direct_lane_layout_supported(void);
-
 void fpkg_critical_notifications_reset(void) {
     g_critical_notification_sent = 0;
 }
@@ -1515,6 +1513,12 @@ void a53_transport_reset_stats(void) {
     g_elapsed_ticks = 0;
 }
 
+static int direct_lane_layout_supported(void);
+
+void fpkg_critical_notifications_reset(void) {
+    g_critical_notification_sent = 0;
+}
+
 void a53_transport_make_fpkg(struct fpkg_patch_transport *out, int fast_mode,
                             uint32_t firmware) {
     memset(out, 0, sizeof(*out));
@@ -1565,26 +1569,6 @@ _Static_assert(MSGBUF_DMA_SOURCE_PA ==
                    A53_DMA_BASE_PA + A53_DMA_SOURCE_OFF,
                "A53 DMA source offset");
 
-static int direct_lane_layout_supported(void) {
-    if (!g_initialized)
-        return 0;
-    uint64_t state = g_state_addr - g_mp4sc;
-    uint64_t flags = g_flags_addr - g_mp4sc;
-    uint64_t size = g_size_slot - g_mp4sc;
-    uint64_t iommu = g_iommu_slot - g_mp4sc;
-    uint64_t buffer = g_buffer_slot - g_mp4sc;
-    for (size_t i = 0;
-         i < sizeof(g_mailbox_layouts) / sizeof(g_mailbox_layouts[0]); i++) {
-        if (state == g_mailbox_layouts[i].state &&
-            flags == g_mailbox_layouts[i].flags &&
-            size == g_mailbox_layouts[i].size &&
-            iommu == g_mailbox_layouts[i].iommu &&
-            buffer == g_mailbox_layouts[i].buffer)
-            return 1;
-    }
-    return 0;
-}
-
 /* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear it sleeps 1 s before notifying us; with it set it returns at once. */
 enum {
     MP4_STATE_OFF = 0x4ec,
@@ -1605,10 +1589,6 @@ static uint64_t alias_1423_now_ns(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static uint64_t alias_1423_now_ms(void) {
-    return alias_1423_now_ns() / 1000000ULL;
 }
 
 /* FINISH zeroes the state, and a task still queued then would start a new
@@ -1651,479 +1631,809 @@ static int wait_coredump_task_idle(void) {
 struct polled_reply {
     uint32_t offset;       /* Reply header position in the DMA buffer. */
     uint32_t min_text;     /* Minimum GET_MSGBUF text_size when worker_nonce == 0. */
-;
-
-
-struct fpkg_backtrace_packet {
-    uint32_t outer[16];
-    struct deci5s_cmd_hdr header;
-    struct sdbgp_read_command command;
-    uint64_t reserved;
-};
-_Static_assert(sizeof(struct fpkg_backtrace_packet) == 0xa8,
-               "GET_BACKTRACE request ABI");
-_Static_assert(sizeof(struct fpkg_backtrace_packet) +
-                   sizeof(struct fpkg_bootstrap_deci_plan) +
-                   MSGBUF_NEW_TABLE_SNAPSHOT_SIZE +
-                   sizeof(struct deci5s_cmd_hdr) + 0x28U <=
-                   SDBGP_SCAN_SIZE,
-               "GET_BACKTRACE request and response fit the DECI aperture");
-
-static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
-                                   uint64_t nonce,
-                                   struct fpkg_bootstrap_worker_result *out) {
-    enum { WORKER_RESPONSE_SIZE = sizeof(struct sdbgp_command) +
-                                  sizeof(struct fpkg_bootstrap_deci_result) };
-    uint8_t raw[SDBGP_SCAN_SIZE];
-    struct sdbgp_response_view view;
-    struct sdbgp_command response;
-    size_t response_off = 0;
-    if (!buffer || !out ||
-        request_size > sizeof(raw) - sizeof(struct deci5s_cmd_hdr) -
-                       WORKER_RESPONSE_SIZE)
-        return -1;
-    const size_t response_cap = sizeof(raw) - request_size;
-    if (kernel_copyout(buffer + request_size, raw, response_cap) != 0 ||
-        locate_sdbgp_response(raw, response_cap, 0, 0, 1,
-                              &view) != 0 ||
-        find_response_command(raw, &view, 0, SDBGP_RES_GET_BACKTRACE,
-                              &response_off, &response) != 0 ||
-        response.packet_no != 0 || response.flags != 0)
-        return -1;
-
-    /* Stock GET_BACKTRACE reserves an extra 0x18-byte body before its stack
-     * frames. The worker returns exactly WORKER_RESPONSE_SIZE bytes. The
-     * caller also requires a completed transport before retrying. */
-    if (response.total_size >= WORKER_RESPONSE_SIZE + 0x18U &&
-        response.self_size <= WORKER_RESPONSE_SIZE) {
-        uint64_t response_nonce;
-        memcpy(&response_nonce, raw + response_off +
-               sizeof(struct sdbgp_command), sizeof(response_nonce));
-        return response_nonce == nonce ? -1 : 1;
-    }
-    if (response.self_size != WORKER_RESPONSE_SIZE ||
-        response.total_size != WORKER_RESPONSE_SIZE)
-        return -1;
-    struct fpkg_bootstrap_deci_result deci;
-    memcpy(&deci, raw + response_off + sizeof(struct sdbgp_command),
-           sizeof(deci));
-    /* A worker-sized response without its marker may be an interrupted
-     * worker. Only the longer stock response permits a second invocation. */
-    return fpkg_bootstrap_decode_deci_result(&deci, nonce, out);
-}
-
-
-
-/* -------------------------------------------------------------------------
- * 14.23 alias-L2 bootstrap helpers.
- *
- * The 14.23 MP4 mailbox closes the far-write aperture, so this path keeps
- * every mailbox response inside the 2 MiB DMA buffer: a writable test alias
- * verifies the L2 PTE update, a second R-X alias maps the worker executable,
- * and the GET_MMU dispatch entry is raced to that alias.
- * ------------------------------------------------------------------------- */
-enum {
-    ALIAS_1423_DS_VA = 0x88700000U,
-    ALIAS_1423_RESP_OFF = 0x4000U,
-    ALIAS_1423_PAYLOAD_OFF = 0x4068U,
+    uint64_t worker_nonce; /* Nonzero for GET_BACKTRACE worker requests. */
 };
 
-#ifndef KSTUFF_ALIAS_RACE_COPY_SIZE
-#define KSTUFF_ALIAS_RACE_COPY_SIZE 0x171140ULL
-#endif
+                                   struct fpkg_bootstrap_worker_result *out);
 
-_Static_assert(KSTUFF_ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
-               KSTUFF_ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
-               "alias-1423 race copy window size");
-
-int a53_transport_alias_dma_read_1423(uint32_t offset, void *dst,
-                                      uint32_t size) {
-    uint64_t buffer = 0;
-    if (!g_initialized || !dst || !size || offset > 0x200000U ||
-        size > 0x200000U - offset ||
-        kread64_checked(g_buffer_slot, &buffer) != 0 ||
-        (buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0)
-        return -1;
-    return kernel_copyout(buffer + offset, dst, size) == 0 ? 0 : -1;
-}
-
-int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
-                                       uint32_t size) {
-    uint64_t buffer = 0;
-    if (!g_initialized || !src || !size || offset > 0x200000U ||
-        size > 0x200000U - offset ||
-        kread64_checked(g_buffer_slot, &buffer) != 0 ||
-        (buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0)
-        return -1;
-    return kernel_copyin(src, buffer + offset, size) == 0 ? 0 : -1;
-}
-
-/* Size of a GET_MSGBUF reply without text. The A53 writes the reply header last, after every command in the request has run. */
-#define ALIAS_1423_EMPTY_REPLY_SIZE 0x68U
-
-/* Wait until A53 finishes writing either a GET_MSGBUF reply of at least
- * min_text bytes (worker_nonce == 0) or a completed worker reply carrying
- * worker_nonce and a result marker. One copyout reads the full 0x68-byte
- * reply envelope coherently on each poll. */
-static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
-                                 uint64_t worker_nonce, int race_reply) {
-    enum { INVALID_WORKER_IDLE_MS = 500 };
-    const uint64_t start_ms = alias_1423_now_ms();
-    const int have_clock = start_ms != 0;
-    uint64_t bad_idle_since_ms = 0;
-    int bad_idle_active = 0;
-    int bad_worker_idle = 0;
-    uint8_t last_hdr[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};
-    uint32_t last_magic = 0, last_psz = 0, last_marker = 0, last_counters = 0;
-    uint64_t last_nonce = 0;
-    uint32_t last_pending = 0xffffffffU;
-    /* The clock ends the wait. The rounds, each longer than 1 ms, are only
-     * counted in case it cannot be read. */
-    for (uint32_t round = 0; round < A53_ALIAS_REPLY_LIMIT_MS; ++round) {
-        uint8_t hdr[ALIAS_1423_EMPTY_REPLY_SIZE];
-        uint32_t magic = 0, packet_size = 0, text_size = 0;
-        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0) {
-            set_alias_error("reply copyout failed");
-            return -1;
-        }
-        memcpy(last_hdr, hdr, sizeof(last_hdr));
-        memcpy(&magic, hdr, sizeof(magic));
-        memcpy(&packet_size, hdr + 8, sizeof(packet_size));
-        memcpy(&text_size, hdr + 0x60, sizeof(text_size));
-        last_magic = magic;
-        last_psz = packet_size;
-        const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
-        const int clock_ok = have_clock && now_ms >= start_ms;
-        if (magic == DECI5S_MAGIC) {
-            if (worker_nonce) {
-                struct fpkg_bootstrap_deci_result deci;
-                struct fpkg_bootstrap_worker_result decoded;
-                memcpy(&deci, hdr + 0x58, sizeof(deci));
-                last_nonce = deci.nonce;
-                last_marker = deci.marker;
-                last_counters = deci.counters;
-                if (fpkg_bootstrap_decode_deci_result(
-                        &deci, worker_nonce, &decoded) == 0)
-                    return 0;
-                uint32_t pending = 0;
-                if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF,
-                                    &pending) == 0 &&
-                    (last_pending = pending, (pending & 0xffffU) == 0)) {
-                    int bad_expired = 0;
-                    if (clock_ok) {
-                        if (!bad_idle_active) {
-                            bad_idle_active = 1;
-                            bad_idle_since_ms = now_ms;
-                        } else if (now_ms >= bad_idle_since_ms &&
-                                   now_ms - bad_idle_since_ms >=
-                                       INVALID_WORKER_IDLE_MS) {
-                            bad_expired = 1;
-                        }
-                    } else if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS) {
-                        bad_expired = 1;
-                    }
-                    if (bad_expired) {
-                        set_alias_error(
-                            "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d",
-                            last_magic, last_psz, last_marker, last_counters,
-                            last_pending, last_nonce == worker_nonce);
-                        return -1;
-                    }
-                } else {
-                    bad_idle_active = 0;
-                    bad_worker_idle = 0;
-                }
-            } else if (race_reply) {
-                if (packet_size > ALIAS_1423_EMPTY_REPLY_SIZE)
-                    return 0;
-            } else if (text_size >= min_text &&
-                       packet_size == ALIAS_1423_EMPTY_REPLY_SIZE +
-                                          round_up_8(text_size)) {
-                return 0;
-            }
-        }
-        if (clock_ok && now_ms - start_ms >= A53_ALIAS_REPLY_LIMIT_MS)
-            break;
-        usleep(1000);
-    }
-    (void)kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &last_pending);
-    if (worker_nonce) {
-        uint32_t st = 0, fl = 0, seq = 0, cmd = 0;
-        (void)kread32_checked(g_mp4sc + MP4_STATE_OFF, &st);
-        (void)kread32_checked(g_mp4sc + MP4_FLAGS_OFF, &fl);
-        (void)kread32_checked(g_mp4sc + 0x160, &seq);
-        (void)kread32_checked(g_mp4sc + 0x164, &cmd);
-        klog_printf("kstuff-ng: DIAG WORKERFAIL st=0x%x fl=0x%x p=0x%x seq=0x%x cmd=0x%x r0=%02x%02x%02x%02x r8=%02x%02x%02x%02x r60=%02x%02x%02x%02x\n",
-                    st, fl, last_pending, seq, cmd,
-                    last_hdr[0], last_hdr[1], last_hdr[2], last_hdr[3],
-                    last_hdr[8], last_hdr[9], last_hdr[10], last_hdr[11],
-                    last_hdr[0x60], last_hdr[0x61], last_hdr[0x62], last_hdr[0x63]);
-    }
-    const uint64_t now = alias_1423_now_ms();
-    const uint64_t elapsed_ms = (start_ms && now >= start_ms) ? (now - start_ms) : 0;
-    set_alias_error("%s timeout m=0x%x psz=0x%x p=0x%x ms=%lu",
-                    worker_nonce ? "worker" : (race_reply ? "race" : "read"),
-                    last_magic, last_psz, last_pending,
-                    (unsigned long)elapsed_ms);
-    return A53_ALIAS_NO_REPLY;
-}
-
-/* polled_text / worker_nonce: poll the DMA reply buffer and settle the kernel
- * coredump task when coredump_task_layout_known() holds; otherwise fall back
- * to the kernel kevent notification.
- * Returns 0, A53_ALIAS_NO_REPLY, or -1 for any other failure. */
-static int a53_transport_alias_send_1423(const void *request,
-                                         uint32_t request_size,
-                                         uint32_t spin_off, uint32_t spin_val,
-                                         uint32_t spin_ms,
-                                         uint64_t spin_copy_len,
-                                         uint32_t polled_text,
-                                         uint64_t worker_nonce) {
+/* polled: poll the DMA buffer for this reply, or NULL to wait for the kernel's event. */
+                                 int core1, int far_write, uint64_t *buffer_out,
+                                 const struct deci5s_mem_arg *write_arguments,
+                                 uint32_t write_count, int worker_invoke,
+                                 uint32_t source_offset_override,
+                                 int allow_response_timeout,
+                                  int clear_response,
+                                  const struct polled_reply *polled) {
     uint64_t started = sceKernelReadTsc();
-    uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
-    uint32_t sequence = 0, command = 0;
-    int fd = -1, kq = -1, result = -1;
-    set_alias_error("none");
-    if (!g_initialized || !request ||
-        request_size < sizeof(struct deci5s_cmd_hdr) ||
-        request_size > 0x1000U ||
-        (polled_text && worker_nonce) ||
-        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t))) {
-        set_alias_error("alias_send invalid args");
-        return -1;
-    }
-    a53_transport_shutdown();
-    original_auth = swap_auth(SYSCORE_AUTH_ID);
-    if (open_transport_pair(&fd, &kq) != 0) {
-        set_alias_error("open_transport_pair failed");
+    uint64_t transaction = ++g_transactions;
+    uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
+    const char *failure_stage = "validate request";
+    uint64_t buffer = 0, iommu = 0, raw_size = 0;
+    uint32_t sequence = 0;
+    uint32_t command = 0;
+    uint32_t shadow = core1 ? 0x168U : 0x164U;
+    int result = -1;
+    int fd = -1, kq = -1;
+    int submitted = 0;
+    int failure_reported = 0;
+    uint8_t *response_data = NULL;
+    uint32_t response_size = 0;
+    if (buffer_out)
+        *buffer_out = 0;
+    if (!direct_lane_layout_supported() ||
+        !request || request_size < sizeof(struct deci5s_cmd_hdr) +
+                                    (core1 ? 0x40U : 0U) ||
+        (source_size && !source) ||
+        (source_offset_override ?
+            (source_offset_override != 0x10000U ||
+             source_size != MSGBUF_NEW_TABLE_PUBLISH_SIZE ||
+             !far_write) :
+            source_size > SDBGP_SCAN_SIZE) ||
+        (worker_invoke && (write_count || !core1 || far_write)) ||
+        (allow_response_timeout &&
+         (far_write || !buffer_out || source_size ||
+          write_count || worker_invoke)) ||
+        (clear_response &&
+         (far_write || !buffer_out || source_size ||
+          write_count || worker_invoke)) ||
+        (write_count && (!write_arguments || write_count > 2 || far_write ||
+                         source_size))) {
+        klog_printf("kstuff-ng: fpkg: [!] invalid SDBGP transport request or mailbox layout\n");
         goto out;
     }
-    const int layout_known = coredump_task_layout_known();
-    const int want_polled = polled_text != 0 || worker_nonce != 0 || spin_ms != 0;
-    if (want_polled && !layout_known) {
-        klog_printf("kstuff-ng: fpkg: coredump task layout unknown; waiting for the kernel event\n");
-        polled_text = 0;
-        worker_nonce = 0;
+    if (write_count) {
+        /* The stock builder reserves a result plus padded argument bytes.
+         * Allocate before submission; inspect the snapshot before FINISH. */
+        failure_stage = "allocate WRITE_MEMORY response";
+        response_size = sizeof(struct deci5s_cmd_hdr);
+        for (uint32_t i = 0; i < write_count; i++) {
+            if (write_arguments[i].size == 0 ||
+                write_arguments[i].size > SDBGP_MAX_WRITE_CHUNK)
+                goto out;
+            response_size += sizeof(struct sdbgp_write_command) +
+                             sizeof(struct sdbgp_read_result) +
+                             round_up_8((uint32_t)write_arguments[i].size);
+        }
     }
-    const int use_polled = want_polled && layout_known;
-    if (kwrite32(g_state_addr, use_polled ? ~0U : ~0x10U) != 0 ||
+    if (response_size) {
+        response_data = malloc(response_size);
+        if (!response_data)
+            goto out;
+    }
+    /* Scalar/batch preflight may have retained the dump fd. Direct lane
+     * transactions need their own coredump session. */
+    a53_transport_shutdown();
+    failure_stage = "open transport";
+    if (open_transport_pair(&fd, &kq) != 0)
+        goto out;
+    if (polled && !coredump_task_layout_known()) {
+        klog_printf("kstuff-ng: fpkg: coredump task layout unknown; waiting for the kernel event\n");
+        polled = NULL;
+    }
+    failure_stage = "prepare and validate mailbox";
+    if (kwrite32(g_state_addr, polled ? ~0U : ~0x10U) != 0 ||
         kwrite32(g_flags_addr, 0x210U) != 0 ||
         kread64_checked(g_buffer_slot, &buffer) != 0 ||
         kread64_checked(g_iommu_slot, &iommu) != 0 ||
         kread64_checked(g_size_slot, &raw_size) != 0 ||
-        kread32_checked(g_mp4sc + 0x160, &sequence) != 0) {
-        set_alias_error("mailbox state/dma setup failed");
-        goto out;
-    }
-    if ((buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0 ||
-        !iommu || (iommu & 0xfffULL) != 0 ||
-        raw_size < 0x200000ULL || raw_size > UINT32_MAX ||
-        request_size > raw_size) {
-        set_alias_error("invalid dma buffer bounds");
+        kread32_checked(g_mp4sc + 0x160, &sequence) != 0 ||
+        (buffer >> 40) != 0xffffffULL ||
+        (buffer & 0xfffffULL) != 0 ||
+        raw_size > UINT32_MAX ||
+        raw_size > UINT64_MAX - buffer ||
+        raw_size < A53_DMA_SOURCE_OFF + SDBGP_SCAN_SIZE ||
+        (core1 && source_size &&
+         raw_size < A53_DMA_AUX_SOURCE_OFF + source_size) ||
+        request_size > raw_size ||
+        response_size > raw_size - request_size) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox preparation or aperture validation failed\n");
         goto out;
     }
     sequence++;
-    command = (MP4_COREDUMP_CMD & 0xfffff000U) | (sequence & 0xffU);
-    /* Clear the full 0x68-byte reply + worker result slot before triggering
-     * so no leftover header, text_size, nonce, or marker can satisfy polling. */
-    const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};
-    if (kernel_copyin(no_reply, buffer + ALIAS_1423_RESP_OFF,
-                      sizeof(no_reply)) != 0 ||
-        kernel_copyin(request, buffer, request_size) != 0) {
-        set_alias_error("dma request copyin failed");
-        goto out;
-    }
-    if (kwrite32(g_zcn_bar2 + 0xf7000, (uint32_t)(iommu >> 32)) != 0 ||
-        kwrite32(g_zcn_bar2 + 0xf8000, (uint32_t)iommu) != 0 ||
-        kwrite32(g_zcn_bar2 + 0xf9000, (uint32_t)raw_size) != 0 ||
-        kwrite32(g_mp4sc + 0x160, sequence) != 0 ||
-        kwrite32(g_mp4sc + 0x164, command) != 0 ||
-        kwrite32(g_zcn_bar2 + 0xf6000, command) != 0) {
-        set_alias_error("mailbox trigger failed");
-        goto out;
-    }
-    if (polled_text || worker_nonce) {
-        result = alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
-                                       polled_text, worker_nonce, 0);
-        if (result != 0) {
-            if (strcmp(g_last_alias_error, "none") == 0)
-                set_alias_error("%s", worker_nonce ? "polled worker reply missing"
-                                                   : "polled read reply missing");
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
-                        g_last_alias_error);
+    command = coredump_command(sequence);
+    struct deci5s_cmd_hdr *inner = (struct deci5s_cmd_hdr *)
+        ((uint8_t *)request + (core1 ? 0x40U : 0U));
+    inner->header.timestamp = sceKernelReadTsc();
+    /* Direct worker requests keep their stock zero sequence. */
+    if (write_count)
+        inner->sequence_no = sequence;
+    /* SDBGP appends the response after the request. Clear stale packets
+     * before each request, including worker invocations. */
+    if (core1 || clear_response) {
+        uint8_t zero[SDBGP_SCAN_SIZE] = {0};
+        failure_stage = "clear response buffer";
+        if (kernel_copyin(zero, buffer, sizeof(zero)) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP response-buffer clear failed\n");
             goto out;
         }
-        load_stamp(worker_nonce ? "a53 alias worker reply seen" :
-                                  "a53 alias reply seen");
-        if (wait_coredump_task_idle() != 0) {
-            set_alias_error("coredump task did not go idle");
-            klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
-            result = -1;
-        }
+    }
+    if (polled) {
+        const size_t clear_size = polled->min_text
+            ? MSGBUF_DECI_PREFIX_SIZE : sizeof(struct deci5s_cmd_hdr);
+        const uint8_t zero[MSGBUF_DECI_PREFIX_SIZE] = {0};
+        _Static_assert(sizeof(zero) >= sizeof(struct deci5s_cmd_hdr),
+                       "polled reply clear buffer size");
+        failure_stage = "clear polled reply";
+        if (polled->offset < request_size ||
+            polled->offset > raw_size - clear_size ||
+            kernel_copyin(zero, buffer + polled->offset, clear_size) != 0)
+            goto out;
+    }
+    failure_stage = "copy source";
+    uint32_t source_offset = source_offset_override ?
+        source_offset_override : core1 ? A53_DMA_AUX_SOURCE_OFF :
+                                         A53_DMA_SOURCE_OFF;
+    if (source_offset > raw_size || source_size > raw_size - source_offset) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP source exceeds DMA aperture\n");
         goto out;
     }
-    {
-        struct kevent event;
-        int events = 0;
-        int reply_complete = 0;
-        memset(&event, 0, sizeof(event));
-        if (spin_ms) {
-            /* Keep overwriting the builder word until the reply header shows
-             * that the A53 has consumed it. An early kqueue notification
-             * does not prove that. */
-            enum { FALLBACK_MAX_WRITES = 2000000U };
-            const uint64_t begin = alias_1423_now_ms();
-            const int have_clock = begin != 0;
-            const uint64_t end = begin + spin_ms;
-            uint64_t consumed_ms = 0;
-            uint32_t writes = 0;
-            int consumed = 0;
-            for (;;) {
-                if (kernel_copyin(&spin_val, buffer + spin_off,
-                                  sizeof(spin_val)) != 0)
-                    break;
-                /* Sampled rarely in one coherent copyout so checking the
-                 * reply header does not slow the write spin. */
-                uint32_t reply_hdr[3];
-                if ((writes++ & 15U) == 0 &&
-                    kernel_copyout(buffer + ALIAS_1423_RESP_OFF, reply_hdr,
-                                   sizeof(reply_hdr)) == 0 &&
-                    reply_hdr[0] == DECI5S_MAGIC &&
-                    reply_hdr[2] > ALIAS_1423_EMPTY_REPLY_SIZE) {
-                    const uint64_t now = have_clock ? alias_1423_now_ms() : 0;
-                    consumed = 1;
-                    reply_complete = 1;
-                    consumed_ms = (have_clock && now >= begin) ? (now - begin) : 0;
-                    break;
-                }
-                const uint64_t now = have_clock ? alias_1423_now_ms() : 0;
-                if (have_clock && now >= begin) {
-                    if (now >= end) {
-                        consumed_ms = now - begin;
-                        break;
-                    }
-                } else if (writes >= FALLBACK_MAX_WRITES) {
-                    break;
-                }
-            }
-            klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms, copy=0x%x\n",
-                        consumed, (unsigned long)consumed_ms, writes, spin_ms,
-                        (unsigned)spin_copy_len);
+    /* SDK kernel_copyin is backed by a pipe write. Keep each transfer at
+     * one page so a large source copy cannot block in write(). */
+    for (uint32_t offset = 0; offset < source_size; offset += 0x1000U) {
+        uint32_t chunk = source_size - offset;
+        if (chunk > 0x1000U)
+            chunk = 0x1000U;
+        if (kernel_copyin((const uint8_t *)source + offset,
+                          buffer + source_offset + offset, chunk) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP source copy failed\n");
+            goto out;
         }
-        /* The A53 writes its reply header last. With state bit 0x10 set,
-         * kevent is suppressed, so wait for a valid reply after a spin timeout
-         * and then use the verified settled-task check. Without the known task
-         * layout, keep bit 0x10 clear and fall back to the original event. */
-        if (use_polled) {
-            result = reply_complete ? 0 :
-                alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0, 1);
-            if (result != 0) {
-                if (strcmp(g_last_alias_error, "none") == 0)
-                    set_alias_error("polled race reply missing");
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
-                            g_last_alias_error);
+        if (source_offset_override) {
+            uint8_t verify[0x1000];
+            if (kernel_copyout(buffer + source_offset + offset,
+                               verify, chunk) != 0 ||
+                memcmp(verify, (const uint8_t *)source + offset,
+                       chunk) != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] SDBGP source DMA readback mismatch\n");
                 goto out;
             }
-            load_stamp("a53 alias race reply complete");
-            if (wait_coredump_task_idle() != 0) {
-                set_alias_error("raced coredump task did not go idle");
-                klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
-                result = -1;
-            }
-            goto out;
-        }
-        {
-            const struct timespec timeout = {A53_ALIAS_REPLY_LIMIT_MS / 1000U, 0};
-            events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
-        }
-        if (events == 1 && (event.flags & EV_ERROR) == 0)
-            result = 0;
-        else if (events == 0) {
-            set_alias_error("race kevent timeout");
-            result = A53_ALIAS_NO_REPLY;
-        } else {
-            set_alias_error("race kevent failed");
         }
     }
+    failure_stage = "copy request";
+    if (kernel_copyin(request, buffer, request_size) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP request copy failed\n");
+        goto out;
+    }
+    uint32_t hi = core1 ? 0xfc000U : 0xf7000U;
+    uint32_t lo = core1 ? 0xfd000U : 0xf8000U;
+    uint32_t sz = core1 ? 0xfe000U : 0xf9000U;
+    uint32_t kick = core1 ? 0xfb000U : 0xf6000U;
+    /* Valid only for the pre-14.23 firmware profiles. 14.23 is deliberately
+     * excluded from msgbuf_firmware_supported: a 0xffffffff aperture wedges
+     * its MP4/A53 mailbox even when the write target is inside the buffer. */
+    uint32_t aperture = far_write ? UINT32_MAX : (uint32_t)raw_size;
+    failure_stage = "program mailbox";
+    if (kwrite32(g_zcn_bar2 + hi, (uint32_t)(iommu >> 32)) != 0 ||
+        kwrite32(g_zcn_bar2 + lo, (uint32_t)iommu) != 0 ||
+        kwrite32(g_zcn_bar2 + sz, aperture) != 0 ||
+        kwrite32(g_mp4sc + 0x160, sequence) != 0 ||
+        kwrite32(g_mp4sc + shadow, command) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox programming failed\n");
+        goto out;
+    }
+    failure_stage = "trigger request";
+    submitted = 1;
+    if (kwrite32(g_zcn_bar2 + kick, command) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox trigger failed\n");
+        goto out;
+    }
+    if (polled) {
+        failure_stage = "poll for response";
+        if (wait_polled_reply(buffer, polled) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP polled reply missing\n");
+            goto out;
+        }
+        load_stamp("a53 polled reply seen");
+        failure_stage = "settle coredump task";
+        if (wait_coredump_task_idle() != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            goto out;
+        }
+        result = 0;
+        goto out;
+    }
+    struct kevent event;
+    struct timespec timeout = {15, 0};
+    failure_stage = "wait for response";
+    int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
+    if (events != 1 || (event.flags & EV_ERROR) != 0) {
+        if (events == 0) {
+            if (!allow_response_timeout)
+                klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox response timeout\n");
+            if (allow_response_timeout) {
+                /* A53 may have produced the stock response without
+                 * delivering the host event. The caller inspects the
+                 * response but must not treat the command as complete. */
+                uint32_t state = 0, flags = 0;
+                if (kread32_checked(g_state_addr, &state) == 0 &&
+                    kread32_checked(g_flags_addr, &flags) == 0)
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE response event missing: "
+                           "transaction=%lu request=%u state=0x%08x "
+                           "flags=0x%08x\n",
+                           (unsigned long)transaction, sequence, state, flags);
+                if (g_state_addr == g_mp4sc + 0x4ecU) {
+                    /* On 13.60 /dev/mp4/dump, d_kqfilter selects +0x760
+                     * when state bit 0x08 is set, or +0x768 for bit 0x10.
+                     * Snapshot both before FINISH clears the session. */
+                    uint64_t event0 = 0, event1 = 0;
+                    if (kread64_checked(g_mp4sc + 0x760U, &event0) == 0 &&
+                        kread64_checked(g_mp4sc + 0x768U, &event1) == 0)
+                        klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH event state: "
+                               "slot760=0x%llx slot768=0x%llx selected=0x%llx\n",
+                               (unsigned long long)event0,
+                               (unsigned long long)event1,
+                               (unsigned long long)((state & 0x10U) ? event1 :
+                                   (state & 0x08U) ? event0 : 0));
+                }
+                uint8_t response_head[sizeof(struct deci5s_cmd_hdr) +
+                                      sizeof(struct sdbgp_command)] = {0};
+                if (request_size <= raw_size &&
+                    sizeof(response_head) <= raw_size - request_size &&
+                    kernel_copyout(buffer + request_size, response_head,
+                                   sizeof(response_head)) == 0) {
+                    struct deci5s_cmd_hdr outer;
+                    struct sdbgp_command response_command;
+                    memcpy(&outer, response_head, sizeof(outer));
+                    memcpy(&response_command,
+                           response_head + sizeof(outer),
+                           sizeof(response_command));
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH: magic=0x%x "
+                           "packet_size=0x%x commands=%u type=0x%x\n",
+                           outer.header.magic, outer.header.packet_size,
+                           outer.num_commands, response_command.type);
+                } else {
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH: response snapshot unavailable\n");
+                }
+                result = 1;
+                goto out;
+            }
+            if (far_write &&
+                source_size == MSGBUF_WORKER_UPLOAD_SIZE) {
+                /* The response was deliberately placed outside the DMA
+                 * buffer. A missing host event does not establish whether
+                 * A53 completed the copy. Callers without a worker readback
+                 * must treat this result as an incomplete upload. */
+                result = 1;
+                goto out;
+            }
+        }
+        else if (events < 0)
+            klog_perror("kstuff-ng: fpkg: [!] SDBGP mailbox response");
+        else
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox event error: %ld\n",
+                   (long)event.data);
+        goto out;
+    }
+    if (response_size) {
+        failure_stage = "validate stock response";
+        if (kernel_copyout(buffer + request_size, response_data,
+                            response_size) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] stock response snapshot failed\n");
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < write_count; i++) {
+        if (parse_write_response(response_data, response_size, 0,
+                                 sequence, write_count, i,
+                                 &write_arguments[i]) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] stock WRITE_MEMORY response validation failed: item=%u/%u\n",
+                   i + 1, write_count);
+            goto out;
+        }
+    }
+    result = 0;
 out:
+    if (result < 0) {
+        report_transport_failure("SDBGP", transaction, failure_stage,
+                                 result, submitted, sequence, command,
+                                 shadow);
+        failure_reported = 1;
+    }
+    /* WRITE_MEMORY batches are numerous; stamping them would flood klog. */
+    if (!write_count)
+        load_stamp("a53 request answered");
     if (fd >= 0) {
         uint32_t finish[2] = {8, 0};
-        if (ioctl(fd, IOCTL_FINISH, finish) < 0 && result == 0) {
-            set_alias_error("ioctl FINISH failed");
+        if (ioctl(fd, IOCTL_FINISH, finish) < 0) {
+            klog_perror("kstuff-ng: fpkg: [!] SDBGP ioctl FINISH");
+            if (!submitted)
+                fpkg_notify_critical(
+                    "[!] CRITICAL FPKG install error: SDBGP transaction #%lu "
+                    "could not finish; mailbox cleanup is unconfirmed",
+                    (unsigned long)transaction);
+            if (result >= 0)
+                failure_stage = "ioctl FINISH";
             result = -1;
         }
     }
+    if (!write_count)
+        load_stamp("a53 request finished");
+    if (result < 0 && !failure_reported)
+        report_transport_failure("SDBGP", transaction, failure_stage,
+                                 result, submitted, sequence, command,
+                                 shadow);
     if (kq >= 0)
         close(kq);
     if (fd >= 0)
         close(fd);
+    free(response_data);
     swap_auth(original_auth);
     g_elapsed_ticks += sceKernelReadTsc() - started;
+    if (submitted && buffer_out)
+        *buffer_out = buffer;
     return result;
 }
 
-int a53_transport_alias_invoke_worker_1423(
-        const void *records, uint32_t count, const void *snapshot,
-        uint32_t snapshot_size, uint64_t nonce,
-        struct fpkg_bootstrap_worker_result *out) {
-    enum { REQ_SIZE = 0x7A8U, PLAN_SIZE = 0x740U,
-           RESTORE_OFF = 0x10U + FPKG_BOOTSTRAP_COUNT * 16U,
-           RESULT_OFF = 0x58U };
-    uint8_t *request = NULL;
-    int result = -1;
-    set_alias_error("none");
-    if (!g_initialized || !records || count != FPKG_BOOTSTRAP_COUNT ||
-        !snapshot || snapshot_size != 0x290U || !out) {
-        set_alias_error("worker invoke invalid args");
+                               int core1, int far_write, uint64_t *buffer_out,
+                               const struct deci5s_mem_arg *write_arguments,
+                               uint32_t write_count, int worker_invoke) {
+    return send_sdbgp_packet_ex(request, request_size, source, source_size,
+                                  core1, far_write, buffer_out,
+                                  write_arguments, write_count, worker_invoke,
+                                   0, 0, 0, NULL);
+}
+
+                               const void *const *sources,
+                               const uint32_t *sizes, uint32_t count) {
+    if (!g_initialized || count == 0 || count > 2 ||
+        (lane != A53_CORE_LANE0 && lane != A53_CORE_LANE1))
         return -1;
-    }
-    request = calloc(1, REQ_SIZE);
-    if (!request) {
-        set_alias_error("worker request alloc failed");
+    for (uint32_t i = 0; i < count; i++)
+        if (!sources[i] || sizes[i] == 0 ||
+            sizes[i] > SDBGP_MAX_WRITE_CHUNK ||
+            addresses[i] > UINT64_MAX - sizes[i])
+            return -1;
+    const uint32_t prefix_size = lane == A53_CORE_LANE1 ? 0x40U : 0;
+    uint32_t inner_size = sizeof(struct deci5s_cmd_hdr);
+    for (uint32_t i = 0; i < count; i++)
+        inner_size += sizeof(struct sdbgp_write_command) +
+                      sizeof(struct deci5s_mem_arg) + round_up_8(sizes[i]);
+    uint8_t *raw = calloc(1, prefix_size + inner_size);
+    if (!raw)
         return -1;
+    if (prefix_size) {
+        uint32_t *outer = (uint32_t *)raw;
+        outer[0] = DECI5S_MAGIC;
+        outer[1] = 0x28U;
+        outer[2] = 0x28U;
+        outer[0x30U / 4U] = 0x11U;
     }
-    struct deci5s_cmd_hdr *hdr = (struct deci5s_cmd_hdr *)request;
-    initialize_outer(hdr, REQ_SIZE, 1);
-    hdr->header.packet_size = ALIAS_1423_RESP_OFF;
-    uint32_t *cmd = (uint32_t *)(request + sizeof(*hdr));
-    cmd[0] = 0x28U;
-    cmd[1] = 0x28U + PLAN_SIZE;
-    cmd[2] = 0x28U;
-    uint8_t *plan = request + 0x68U;
-    uint32_t magic = FPKG_BOOTSTRAP_DECI_MAGIC;
-    uint32_t count32 = FPKG_BOOTSTRAP_COUNT;
-    memcpy(plan, &nonce, sizeof(nonce));
-    memcpy(plan + 8, &magic, sizeof(magic));
-    memcpy(plan + 12, &count32, sizeof(count32));
-    memcpy(plan + 0x10U, records, count * sizeof(struct fpkg_bootstrap_record));
-    memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
-    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0, 0,
-                                      nonce) != 0)
-        goto out;
-    load_stamp("a53 alias worker finished");
-    {
-        uint8_t response[ALIAS_1423_EMPTY_REPLY_SIZE];
-        struct fpkg_bootstrap_deci_result deci;
-        uint32_t response_magic = 0;
-        if (a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, response,
-                                             sizeof(response)) != 0) {
-            set_alias_error("worker response dma read failed");
-            goto out;
-        }
-        memcpy(&response_magic, response, sizeof(response_magic));
-        if (response_magic != DECI5S_MAGIC) {
-            set_alias_error("worker response magic 0x%x", response_magic);
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker response magic 0x%x\n",
-                        response_magic);
-            goto out;
-        }
-        memcpy(&deci, response + RESULT_OFF, sizeof(deci));
-        result = fpkg_bootstrap_decode_deci_result(&deci, nonce, out);
-        if (result != 0)
-            set_alias_error("worker decode failed m=0x%x c=0x%x",
-                            deci.marker, deci.counters);
+    struct deci5s_cmd_hdr *inner =
+        (struct deci5s_cmd_hdr *)(raw + prefix_size);
+    initialize_outer(inner, inner_size, count);
+    struct deci5s_mem_arg arguments[2];
+    uint8_t *cursor = (uint8_t *)(inner + 1);
+    for (uint32_t i = 0; i < count; i++) {
+        struct sdbgp_write_command *command =
+            (struct sdbgp_write_command *)cursor;
+        command->common.self_size = sizeof(*command);
+        command->common.total_size = sizeof(*command) +
+                                     sizeof(arguments[i]) +
+                                     round_up_8(sizes[i]);
+        command->common.type = SDBGP_WRITE_MEMORY;
+        command->common.command_no = i;
+        command->n_args = 1;
+        arguments[i] = (struct deci5s_mem_arg) {0};
+        arguments[i].self_size = sizeof(arguments[i]);
+        arguments[i].access_size = access_size(addresses[i], sizes[i]);
+        arguments[i].mem_type = MEM_TYPE_PA_TO_EL3;
+        arguments[i].addr = addresses[i];
+        arguments[i].size = sizes[i];
+        memcpy(cursor + sizeof(*command), &arguments[i], sizeof(arguments[i]));
+        memcpy(cursor + sizeof(*command) + sizeof(arguments[i]),
+               sources[i], sizes[i]);
+        cursor += command->common.total_size;
     }
-out:
-    free(request);
+    int result = send_sdbgp_packet(raw, prefix_size + inner_size,
+                                     NULL, 0, lane == A53_CORE_LANE1, 0, NULL,
+                                     arguments, count, 0);
+    free(raw);
     return result;
 }
+
+static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
+                                 const void *source, uint32_t source_size,
+                                 int core1, int far_write, uint64_t *buffer_out,
+                                 const struct deci5s_mem_arg *write_arguments,
+                                 uint32_t write_count, int worker_invoke,
+                                 uint32_t source_offset_override,
+                                 int allow_response_timeout,
+                                  int clear_response,
+                                  const struct polled_reply *polled) {
+    uint64_t started = sceKernelReadTsc();
+    uint64_t transaction = ++g_transactions;
+    uint64_t original_auth = swap_auth(SYSCORE_AUTH_ID);
+    const char *failure_stage = "validate request";
+    uint64_t buffer = 0, iommu = 0, raw_size = 0;
+    uint32_t sequence = 0;
+    uint32_t command = 0;
+    uint32_t shadow = core1 ? 0x168U : 0x164U;
+    int result = -1;
+    int fd = -1, kq = -1;
+    int submitted = 0;
+    int failure_reported = 0;
+    uint8_t *response_data = NULL;
+    uint32_t response_size = 0;
+    if (buffer_out)
+        *buffer_out = 0;
+    if (!direct_lane_layout_supported() ||
+        !request || request_size < sizeof(struct deci5s_cmd_hdr) +
+                                    (core1 ? 0x40U : 0U) ||
+        (source_size && !source) ||
+        (source_offset_override ?
+            (source_offset_override != 0x10000U ||
+             source_size != MSGBUF_NEW_TABLE_PUBLISH_SIZE ||
+             !far_write) :
+            source_size > SDBGP_SCAN_SIZE) ||
+        (worker_invoke && (write_count || !core1 || far_write)) ||
+        (allow_response_timeout &&
+         (far_write || !buffer_out || source_size ||
+          write_count || worker_invoke)) ||
+        (clear_response &&
+         (far_write || !buffer_out || source_size ||
+          write_count || worker_invoke)) ||
+        (write_count && (!write_arguments || write_count > 2 || far_write ||
+                         source_size))) {
+        klog_printf("kstuff-ng: fpkg: [!] invalid SDBGP transport request or mailbox layout\n");
+        goto out;
+    }
+    if (write_count) {
+        /* The stock builder reserves a result plus padded argument bytes.
+         * Allocate before submission; inspect the snapshot before FINISH. */
+        failure_stage = "allocate WRITE_MEMORY response";
+        response_size = sizeof(struct deci5s_cmd_hdr);
+        for (uint32_t i = 0; i < write_count; i++) {
+            if (write_arguments[i].size == 0 ||
+                write_arguments[i].size > SDBGP_MAX_WRITE_CHUNK)
+                goto out;
+            response_size += sizeof(struct sdbgp_write_command) +
+                             sizeof(struct sdbgp_read_result) +
+                             round_up_8((uint32_t)write_arguments[i].size);
+        }
+    }
+    if (response_size) {
+        response_data = malloc(response_size);
+        if (!response_data)
+            goto out;
+    }
+    /* Scalar/batch preflight may have retained the dump fd. Direct lane
+     * transactions need their own coredump session. */
+    a53_transport_shutdown();
+    failure_stage = "open transport";
+    if (open_transport_pair(&fd, &kq) != 0)
+        goto out;
+    if (polled && !coredump_task_layout_known()) {
+        klog_printf("kstuff-ng: fpkg: coredump task layout unknown; waiting for the kernel event\n");
+        polled = NULL;
+    }
+    failure_stage = "prepare and validate mailbox";
+    if (kwrite32(g_state_addr, polled ? ~0U : ~0x10U) != 0 ||
+        kwrite32(g_flags_addr, 0x210U) != 0 ||
+        kread64_checked(g_buffer_slot, &buffer) != 0 ||
+        kread64_checked(g_iommu_slot, &iommu) != 0 ||
+        kread64_checked(g_size_slot, &raw_size) != 0 ||
+        kread32_checked(g_mp4sc + 0x160, &sequence) != 0 ||
+        (buffer >> 40) != 0xffffffULL ||
+        (buffer & 0xfffffULL) != 0 ||
+        raw_size > UINT32_MAX ||
+        raw_size > UINT64_MAX - buffer ||
+        raw_size < A53_DMA_SOURCE_OFF + SDBGP_SCAN_SIZE ||
+        (core1 && source_size &&
+         raw_size < A53_DMA_AUX_SOURCE_OFF + source_size) ||
+        request_size > raw_size ||
+        response_size > raw_size - request_size) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox preparation or aperture validation failed\n");
+        goto out;
+    }
+    sequence++;
+    command = coredump_command(sequence);
+    struct deci5s_cmd_hdr *inner = (struct deci5s_cmd_hdr *)
+        ((uint8_t *)request + (core1 ? 0x40U : 0U));
+    inner->header.timestamp = sceKernelReadTsc();
+    /* Direct worker requests keep their stock zero sequence. */
+    if (write_count)
+        inner->sequence_no = sequence;
+    /* SDBGP appends the response after the request. Clear stale packets
+     * before each request, including worker invocations. */
+    if (core1 || clear_response) {
+        uint8_t zero[SDBGP_SCAN_SIZE] = {0};
+        failure_stage = "clear response buffer";
+        if (kernel_copyin(zero, buffer, sizeof(zero)) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP response-buffer clear failed\n");
+            goto out;
+        }
+    }
+    if (polled) {
+        const size_t clear_size = polled->min_text
+            ? MSGBUF_DECI_PREFIX_SIZE : sizeof(struct deci5s_cmd_hdr);
+        const uint8_t zero[MSGBUF_DECI_PREFIX_SIZE] = {0};
+        _Static_assert(sizeof(zero) >= sizeof(struct deci5s_cmd_hdr),
+                       "polled reply clear buffer size");
+        failure_stage = "clear polled reply";
+        if (polled->offset < request_size ||
+            polled->offset > raw_size - clear_size ||
+            kernel_copyin(zero, buffer + polled->offset, clear_size) != 0)
+            goto out;
+    }
+    failure_stage = "copy source";
+    uint32_t source_offset = source_offset_override ?
+        source_offset_override : core1 ? A53_DMA_AUX_SOURCE_OFF :
+                                         A53_DMA_SOURCE_OFF;
+    if (source_offset > raw_size || source_size > raw_size - source_offset) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP source exceeds DMA aperture\n");
+        goto out;
+    }
+    /* SDK kernel_copyin is backed by a pipe write. Keep each transfer at
+     * one page so a large source copy cannot block in write(). */
+    for (uint32_t offset = 0; offset < source_size; offset += 0x1000U) {
+        uint32_t chunk = source_size - offset;
+        if (chunk > 0x1000U)
+            chunk = 0x1000U;
+        if (kernel_copyin((const uint8_t *)source + offset,
+                          buffer + source_offset + offset, chunk) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP source copy failed\n");
+            goto out;
+        }
+        if (source_offset_override) {
+            uint8_t verify[0x1000];
+            if (kernel_copyout(buffer + source_offset + offset,
+                               verify, chunk) != 0 ||
+                memcmp(verify, (const uint8_t *)source + offset,
+                       chunk) != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] SDBGP source DMA readback mismatch\n");
+                goto out;
+            }
+        }
+    }
+    failure_stage = "copy request";
+    if (kernel_copyin(request, buffer, request_size) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP request copy failed\n");
+        goto out;
+    }
+    uint32_t hi = core1 ? 0xfc000U : 0xf7000U;
+    uint32_t lo = core1 ? 0xfd000U : 0xf8000U;
+    uint32_t sz = core1 ? 0xfe000U : 0xf9000U;
+    uint32_t kick = core1 ? 0xfb000U : 0xf6000U;
+    /* Valid only for the pre-14.23 firmware profiles. 14.23 is deliberately
+     * excluded from msgbuf_firmware_supported: a 0xffffffff aperture wedges
+     * its MP4/A53 mailbox even when the write target is inside the buffer. */
+    uint32_t aperture = far_write ? UINT32_MAX : (uint32_t)raw_size;
+    failure_stage = "program mailbox";
+    if (kwrite32(g_zcn_bar2 + hi, (uint32_t)(iommu >> 32)) != 0 ||
+        kwrite32(g_zcn_bar2 + lo, (uint32_t)iommu) != 0 ||
+        kwrite32(g_zcn_bar2 + sz, aperture) != 0 ||
+        kwrite32(g_mp4sc + 0x160, sequence) != 0 ||
+        kwrite32(g_mp4sc + shadow, command) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox programming failed\n");
+        goto out;
+    }
+    failure_stage = "trigger request";
+    submitted = 1;
+    if (kwrite32(g_zcn_bar2 + kick, command) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox trigger failed\n");
+        goto out;
+    }
+    if (polled) {
+        failure_stage = "poll for response";
+        if (wait_polled_reply(buffer, polled) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP polled reply missing\n");
+            goto out;
+        }
+        load_stamp("a53 polled reply seen");
+        failure_stage = "settle coredump task";
+        if (wait_coredump_task_idle() != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            goto out;
+        }
+        result = 0;
+        goto out;
+    }
+    struct kevent event;
+    struct timespec timeout = {15, 0};
+    failure_stage = "wait for response";
+    int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
+    if (events != 1 || (event.flags & EV_ERROR) != 0) {
+        if (events == 0) {
+            if (!allow_response_timeout)
+                klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox response timeout\n");
+            if (allow_response_timeout) {
+                /* A53 may have produced the stock response without
+                 * delivering the host event. The caller inspects the
+                 * response but must not treat the command as complete. */
+                uint32_t state = 0, flags = 0;
+                if (kread32_checked(g_state_addr, &state) == 0 &&
+                    kread32_checked(g_flags_addr, &flags) == 0)
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE response event missing: "
+                           "transaction=%lu request=%u state=0x%08x "
+                           "flags=0x%08x\n",
+                           (unsigned long)transaction, sequence, state, flags);
+                if (g_state_addr == g_mp4sc + 0x4ecU) {
+                    /* On 13.60 /dev/mp4/dump, d_kqfilter selects +0x760
+                     * when state bit 0x08 is set, or +0x768 for bit 0x10.
+                     * Snapshot both before FINISH clears the session. */
+                    uint64_t event0 = 0, event1 = 0;
+                    if (kread64_checked(g_mp4sc + 0x760U, &event0) == 0 &&
+                        kread64_checked(g_mp4sc + 0x768U, &event1) == 0)
+                        klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH event state: "
+                               "slot760=0x%llx slot768=0x%llx selected=0x%llx\n",
+                               (unsigned long long)event0,
+                               (unsigned long long)event1,
+                               (unsigned long long)((state & 0x10U) ? event1 :
+                                   (state & 0x08U) ? event0 : 0));
+                }
+                uint8_t response_head[sizeof(struct deci5s_cmd_hdr) +
+                                      sizeof(struct sdbgp_command)] = {0};
+                if (request_size <= raw_size &&
+                    sizeof(response_head) <= raw_size - request_size &&
+                    kernel_copyout(buffer + request_size, response_head,
+                                   sizeof(response_head)) == 0) {
+                    struct deci5s_cmd_hdr outer;
+                    struct sdbgp_command response_command;
+                    memcpy(&outer, response_head, sizeof(outer));
+                    memcpy(&response_command,
+                           response_head + sizeof(outer),
+                           sizeof(response_command));
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH: magic=0x%x "
+                           "packet_size=0x%x commands=%u type=0x%x\n",
+                           outer.header.magic, outer.header.packet_size,
+                           outer.num_commands, response_command.type);
+                } else {
+                    klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE before FINISH: response snapshot unavailable\n");
+                }
+                result = 1;
+                goto out;
+            }
+            if (far_write &&
+                source_size == MSGBUF_WORKER_UPLOAD_SIZE) {
+                /* The response was deliberately placed outside the DMA
+                 * buffer. A missing host event does not establish whether
+                 * A53 completed the copy. Callers without a worker readback
+                 * must treat this result as an incomplete upload. */
+                result = 1;
+                goto out;
+            }
+        }
+        else if (events < 0)
+            klog_perror("kstuff-ng: fpkg: [!] SDBGP mailbox response");
+        else
+            klog_printf("kstuff-ng: fpkg: [!] SDBGP mailbox event error: %ld\n",
+                   (long)event.data);
+        goto out;
+    }
+    if (response_size) {
+        failure_stage = "validate stock response";
+        if (kernel_copyout(buffer + request_size, response_data,
+                            response_size) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] stock response snapshot failed\n");
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < write_count; i++) {
+        if (parse_write_response(response_data, response_size, 0,
+                                 sequence, write_count, i,
+                                 &write_arguments[i]) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] stock WRITE_MEMORY response validation failed: item=%u/%u\n",
+                   i + 1, write_count);
+            goto out;
+        }
+    }
+    result = 0;
+out:
+    if (result < 0) {
+        report_transport_failure("SDBGP", transaction, failure_stage,
+                                 result, submitted, sequence, command,
+                                 shadow);
+        failure_reported = 1;
+    }
+    /* WRITE_MEMORY batches are numerous; stamping them would flood klog. */
+    if (!write_count)
+        load_stamp("a53 request answered");
+    if (fd >= 0) {
+        uint32_t finish[2] = {8, 0};
+        if (ioctl(fd, IOCTL_FINISH, finish) < 0) {
+            klog_perror("kstuff-ng: fpkg: [!] SDBGP ioctl FINISH");
+            if (!submitted)
+                fpkg_notify_critical(
+                    "[!] CRITICAL FPKG install error: SDBGP transaction #%lu "
+                    "could not finish; mailbox cleanup is unconfirmed",
+                    (unsigned long)transaction);
+            if (result >= 0)
+                failure_stage = "ioctl FINISH";
+            result = -1;
+        }
+    }
+    if (!write_count)
+        load_stamp("a53 request finished");
+    if (result < 0 && !failure_reported)
+        report_transport_failure("SDBGP", transaction, failure_stage,
+                                 result, submitted, sequence, command,
+                                 shadow);
+    if (kq >= 0)
+        close(kq);
+    if (fd >= 0)
+        close(fd);
+    free(response_data);
+    swap_auth(original_auth);
+    g_elapsed_ticks += sceKernelReadTsc() - started;
+    if (submitted && buffer_out)
+        *buffer_out = buffer;
+    return result;
+}
+
+static int send_sdbgp_packet(void *request, uint32_t request_size,
+                               const void *source, uint32_t source_size,
+                               int core1, int far_write, uint64_t *buffer_out,
+                               const struct deci5s_mem_arg *write_arguments,
+                               uint32_t write_count, int worker_invoke) {
+    return send_sdbgp_packet_ex(request, request_size, source, source_size,
+                                  core1, far_write, buffer_out,
+                                  write_arguments, write_count, worker_invoke,
+                                   0, 0, 0, NULL);
+}
+
+static int write_items_on_core(enum a53_core_lane lane,
+                               const uint64_t *addresses,
+                               const void *const *sources,
+                               const uint32_t *sizes, uint32_t count) {
+    if (!g_initialized || count == 0 || count > 2 ||
+        (lane != A53_CORE_LANE0 && lane != A53_CORE_LANE1))
+        return -1;
+    for (uint32_t i = 0; i < count; i++)
+        if (!sources[i] || sizes[i] == 0 ||
+            sizes[i] > SDBGP_MAX_WRITE_CHUNK ||
+            addresses[i] > UINT64_MAX - sizes[i])
+            return -1;
+    const uint32_t prefix_size = lane == A53_CORE_LANE1 ? 0x40U : 0;
+    uint32_t inner_size = sizeof(struct deci5s_cmd_hdr);
+    for (uint32_t i = 0; i < count; i++)
+        inner_size += sizeof(struct sdbgp_write_command) +
+                      sizeof(struct deci5s_mem_arg) + round_up_8(sizes[i]);
+    uint8_t *raw = calloc(1, prefix_size + inner_size);
+    if (!raw)
+        return -1;
+    if (prefix_size) {
+        uint32_t *outer = (uint32_t *)raw;
+        outer[0] = DECI5S_MAGIC;
+        outer[1] = 0x28U;
+        outer[2] = 0x28U;
+        outer[0x30U / 4U] = 0x11U;
+    }
+    struct deci5s_cmd_hdr *inner =
+        (struct deci5s_cmd_hdr *)(raw + prefix_size);
+    initialize_outer(inner, inner_size, count);
+    struct deci5s_mem_arg arguments[2];
+    uint8_t *cursor = (uint8_t *)(inner + 1);
+    for (uint32_t i = 0; i < count; i++) {
+        struct sdbgp_write_command *command =
+            (struct sdbgp_write_command *)cursor;
+        command->common.self_size = sizeof(*command);
+        command->common.total_size = sizeof(*command) +
+                                     sizeof(arguments[i]) +
+                                     round_up_8(sizes[i]);
+        command->common.type = SDBGP_WRITE_MEMORY;
+        command->common.command_no = i;
+        command->n_args = 1;
+        arguments[i] = (struct deci5s_mem_arg) {0};
+        arguments[i].self_size = sizeof(arguments[i]);
+        arguments[i].access_size = access_size(addresses[i], sizes[i]);
+        arguments[i].mem_type = MEM_TYPE_PA_TO_EL3;
+        arguments[i].addr = addresses[i];
+        arguments[i].size = sizes[i];
+        memcpy(cursor + sizeof(*command), &arguments[i], sizeof(arguments[i]));
+        memcpy(cursor + sizeof(*command) + sizeof(arguments[i]),
+               sources[i], sizes[i]);
+        cursor += command->common.total_size;
+    }
+    int result = send_sdbgp_packet(raw, prefix_size + inner_size,
+                                     NULL, 0, lane == A53_CORE_LANE1, 0, NULL,
+                                     arguments, count, 0);
+    free(raw);
+    return result;
+}
+
+int a53_transport_write_memory_on_core(enum a53_core_lane lane,
+                                       uint64_t address, const void *source,
+                                       uint32_t size) {
+    return write_items_on_core(lane, &address, &source, &size, 1);
+}
+
