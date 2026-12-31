@@ -165,15 +165,6 @@ static uint64_t monotonic_ms(void)
 
 /* ShellCore resumes no app at all if a resume request is not answered in time.
  * The install at load has nobody waiting for it. */
-static int resume_has_time(uint32_t ms)
-{
-    if(g_power_monitor.resume_requested != FPKG_RESUME_REQUEST)
-        return 1;
-    uint64_t now = monotonic_ms(), seen = g_power_monitor.resume_seen_ms;
-    return seen && now >= seen &&
-           now - seen + ms <= FPKG_RESUME_TIMEOUT_US / 1000U;
-}
-
 /* With an encrypted FPKG mounted across the sleep, a missing key hook makes the
  * kernel side refuse readiness, and then no app resumes. A late finish is no
  * worse, so there is no limit. The same goes for mounts of unknown kind. */
